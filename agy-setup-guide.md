@@ -81,14 +81,14 @@
 }
 ```
 
-### 2.3 모델별 플랜 쿼터 버킷(`quota`) 매핑 규칙
-각 버킷의 사용률(%)은 `round((1.0 - remaining_fraction) * 100)` 으로 계산합니다.
+### 2.3 모델별 플랜 쿼터 버킷(`quota`) 매핑 및 표시 규칙
+각 버킷의 사용률(%)은 `round((1.0 - remaining_fraction) * 100)` 으로 계산하며, 5시간 한도와 주간 한도가 모두 존재하면 `Plan 5h <N>% Wk <M>%` 형식으로 병행 표시합니다.
 
-| 현재 선택된 모델 (`model.id` / `model.display_name`) | 매핑할 `quota` 버킷 키 |
-| :--- | :--- |
-| **Gemini 4 Argon** (`argon` 포함) | `"gemini-argon-wtu-weekly"` (또는 `"argon"`이 포함된 활성 버킷) |
-| **Claude / GPT 계열** (`claude`, `gpt`, `sonnet`, `opus`, `haiku` 포함) | `"3p-5h"`, `"3p-weekly"` 중 더 높은 사용률(%) |
-| **기타 Gemini 계열** (`gemini-3.8-flash` 등 `gemini` 포함) | `"gemini-5h"`, `"gemini-weekly"` 중 더 높은 사용률(%) |
+| 현재 선택된 모델 (`model.id` / `model.display_name`) | 매핑할 `quota` 버킷 키 | 표시 예시 |
+| :--- | :--- | :--- |
+| **전용 버킷이 활성화된 모델** (`argon`, `carbon`, `neon`, `hydrogen` 전용 키가 존재하고 활성 상태인 경우) | 해당 모델명 포함 활성 버킷 (`*-5h`, `*-weekly` 등) | `Plan Wk 25%` 또는 `Plan 5h 15% Wk 7%` |
+| **Claude / GPT 등 서드파티(3p) 계열** (`claude`, `gpt`, `sonnet`, `opus`, `haiku`, `codex`, `o1-`, `o3-`, `o4-` 포함) | `"3p-5h"`, `"3p-weekly"` | `Plan 5h 50% Wk 20%` |
+| **Gemini 계열 통합 풀** (`gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen` 등 `gemini` 포함) | `"gemini-5h"`, `"gemini-weekly"` | `Plan 5h 15% Wk 7%` |
 
 ---
 
@@ -108,6 +108,7 @@ import (
 	"math"
 	"os"
 	"regexp"
+	"sort"
 	"strings"
 	"unicode/utf8"
 )
@@ -291,44 +292,9 @@ func bucketUsedPercent(b QuotaBucket) (int, bool) {
 	return pct, true
 }
 
-func computePlanPercent(data *StatusLineData) (int, bool) {
-	if len(data.Quota) == 0 {
-		return 0, false
-	}
-
-	modelKey := strings.ToLower(data.Model.ID + " " + data.Model.DisplayName)
-
-	// 1. Gemini Argon 모델 -> gemini-argon-wtu-weekly (또는 argon 포함 버킷)
-	if strings.Contains(modelKey, "argon") {
-		if b, ok := data.Quota["gemini-argon-wtu-weekly"]; ok {
-			if pct, valid := bucketUsedPercent(b); valid {
-				return pct, true
-			}
-		}
-		for k, b := range data.Quota {
-			if strings.Contains(strings.ToLower(k), "argon") {
-				if pct, valid := bucketUsedPercent(b); valid {
-					return pct, true
-				}
-			}
-		}
-	}
-
-	// 2. Claude / GPT (3p) 모델 -> 3p-5h / 3p-weekly
-	if strings.Contains(modelKey, "claude") || strings.Contains(modelKey, "gpt") || strings.Contains(modelKey, "sonnet") || strings.Contains(modelKey, "opus") || strings.Contains(modelKey, "haiku") {
-		return pickGroupPercent(data.Quota, "3p-5h", "3p-weekly")
-	}
-
-	// 3. 기타 Gemini 모델 -> gemini-5h / gemini-weekly
-	if strings.Contains(modelKey, "gemini") {
-		if pct, ok := pickGroupPercent(data.Quota, "gemini-5h", "gemini-weekly"); ok {
-			return pct, true
-		}
-	}
-
-	// Fallback
-	for _, key := range []string{"gemini-argon-wtu-weekly", "gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly"} {
-		if b, ok := data.Quota[key]; ok {
+func firstValidPercent(quota map[string]QuotaBucket, keys []string) (int, bool) {
+	for _, k := range keys {
+		if b, ok := quota[k]; ok {
 			if pct, valid := bucketUsedPercent(b); valid {
 				return pct, true
 			}
@@ -337,32 +303,122 @@ func computePlanPercent(data *StatusLineData) (int, bool) {
 	return 0, false
 }
 
-func pickGroupPercent(quota map[string]QuotaBucket, fiveHourKey, weeklyKey string) (int, bool) {
-	b5, ok5 := quota[fiveHourKey]
+func formatGroupPlan(quota map[string]QuotaBucket, fiveHourKey, weeklyKey string) (string, bool) {
 	p5, v5 := 0, false
-	if ok5 {
+	if b5, ok := quota[fiveHourKey]; ok {
 		p5, v5 = bucketUsedPercent(b5)
 	}
 
-	bw, okw := quota[weeklyKey]
 	pw, vw := 0, false
-	if okw {
+	if bw, ok := quota[weeklyKey]; ok {
 		pw, vw = bucketUsedPercent(bw)
 	}
 
 	if v5 && vw {
-		if pw > p5 {
-			return pw, true
-		}
-		return p5, true
+		return fmt.Sprintf("Plan 5h %d%% Wk %d%%", p5, pw), true
 	}
 	if v5 {
-		return p5, true
+		return fmt.Sprintf("Plan 5h %d%%", p5), true
 	}
 	if vw {
-		return pw, true
+		return fmt.Sprintf("Plan Wk %d%%", pw), true
 	}
-	return 0, false
+	return "", false
+}
+
+func formatCodenamePlan(quota map[string]QuotaBucket, codename string) (string, bool) {
+	var fiveHourKeys, weeklyKeys, otherKeys []string
+	for k := range quota {
+		lk := strings.ToLower(k)
+		if !strings.Contains(lk, codename) {
+			continue
+		}
+		if strings.Contains(lk, "5h") {
+			fiveHourKeys = append(fiveHourKeys, k)
+		} else if strings.Contains(lk, "weekly") || strings.Contains(lk, "7d") {
+			weeklyKeys = append(weeklyKeys, k)
+		} else {
+			otherKeys = append(otherKeys, k)
+		}
+	}
+	sort.Strings(fiveHourKeys)
+	sort.Strings(weeklyKeys)
+	sort.Strings(otherKeys)
+
+	p5, v5 := firstValidPercent(quota, fiveHourKeys)
+	pw, vw := firstValidPercent(quota, weeklyKeys)
+
+	if v5 && vw {
+		return fmt.Sprintf("Plan 5h %d%% Wk %d%%", p5, pw), true
+	}
+	if v5 {
+		return fmt.Sprintf("Plan 5h %d%%", p5), true
+	}
+	if vw {
+		return fmt.Sprintf("Plan Wk %d%%", pw), true
+	}
+	if po, vo := firstValidPercent(quota, otherKeys); vo {
+		return fmt.Sprintf("Plan %d%%", po), true
+	}
+	return "", false
+}
+
+func isThirdPartyModel(modelKey string) bool {
+	for _, kw := range []string{"claude", "gpt", "sonnet", "opus", "haiku", "codex", "o1-", "o3-", "o4-"} {
+		if strings.Contains(modelKey, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func renderPlanUsage(data *StatusLineData) string {
+	if len(data.Quota) == 0 {
+		return dim("Plan --%")
+	}
+
+	modelKey := strings.ToLower(data.Model.ID + " " + data.Model.DisplayName)
+
+	// 1. 모델 전용 버킷이 활성화된 경우 우선 매핑 (예: argon/carbon/neon/hydrogen 전용 버킷)
+	for _, codename := range []string{"argon", "carbon", "neon", "hydrogen"} {
+		if strings.Contains(modelKey, codename) {
+			if label, ok := formatCodenamePlan(data.Quota, codename); ok {
+				return dim(label)
+			}
+		}
+	}
+
+	// 2. Claude / GPT 등 서드파티(3p) 모델 -> 3p-5h / 3p-weekly 병행 표시
+	if isThirdPartyModel(modelKey) {
+		if label, ok := formatGroupPlan(data.Quota, "3p-5h", "3p-weekly"); ok {
+			return dim(label)
+		}
+	}
+
+	// 3. Gemini 계열 모델 (Hydrogen, Neon, Carbon 등 통합 풀) -> gemini-5h / gemini-weekly 병행 표시
+	if strings.Contains(modelKey, "gemini") {
+		if label, ok := formatGroupPlan(data.Quota, "gemini-5h", "gemini-weekly"); ok {
+			return dim(label)
+		}
+	}
+
+	// 4. Fallback: 통합 버킷 우선, 이후 활성 버킷 중 첫 번째
+	if label, ok := formatGroupPlan(data.Quota, "gemini-5h", "gemini-weekly"); ok {
+		return dim(label)
+	}
+	if label, ok := formatGroupPlan(data.Quota, "3p-5h", "3p-weekly"); ok {
+		return dim(label)
+	}
+
+	var keys []string
+	for k := range data.Quota {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	if pct, ok := firstValidPercent(data.Quota, keys); ok {
+		return dim(fmt.Sprintf("Plan %d%%", pct))
+	}
+	return dim("Plan --%")
 }
 
 func stripANSI(s string) string {
@@ -422,12 +478,7 @@ func renderRight(data *StatusLineData) string {
 	// 5. 최우측: 컨텍스트 사용량(Ctx) 및 현재 모델 플랜 사용량(Plan)
 	ctxPct := computeContextPercent(data)
 	items = append(items, dim(fmt.Sprintf("Ctx %d%%", ctxPct)))
-
-	if planPct, ok := computePlanPercent(data); ok {
-		items = append(items, dim(fmt.Sprintf("Plan %d%%", planPct)))
-	} else {
-		items = append(items, dim("Plan --%"))
-	}
+	items = append(items, renderPlanUsage(data))
 
 	sep := dim(" · ")
 	return strings.Join(items, sep)
@@ -577,19 +628,19 @@ PY
 
 #### Windows (PowerShell)
 ```powershell
-$sample = '{"model":{"id":"gemini-4-argon-medium","display_name":"Gemini 4 Argon (Medium)","effort":"medium"},"context_window":{"used_percentage":14.2,"context_window_size":1048576},"quota":{"gemini-argon-wtu-weekly":{"remaining_fraction":0.752994}},"cycle_mode":"auto","task_count":1,"terminal_width":110}'
+$sample = '{"model":{"id":"gemini-4-neon-medium","display_name":"Gemini 4 Neon (Medium)","effort":"medium"},"context_window":{"used_percentage":14.2,"context_window_size":1048576},"quota":{"gemini-5h":{"remaining_fraction":0.85},"gemini-weekly":{"remaining_fraction":0.93}},"cycle_mode":"auto","task_count":1,"terminal_width":120}'
 $sample | & "$HOME\.gemini\antigravity-cli\bin\agy-statusline.exe"
 ```
 
 #### macOS (`zsh` / `bash`)
 ```zsh
-printf '%s' '{"model":{"id":"gemini-4-argon-medium","display_name":"Gemini 4 Argon (Medium)","effort":"medium"},"context_window":{"used_percentage":14.2,"context_window_size":1048576},"quota":{"gemini-argon-wtu-weekly":{"remaining_fraction":0.752994}},"cycle_mode":"auto","task_count":1,"terminal_width":110}' \
+printf '%s' '{"model":{"id":"gemini-4-neon-medium","display_name":"Gemini 4 Neon (Medium)","effort":"medium"},"context_window":{"used_percentage":14.2,"context_window_size":1048576},"quota":{"gemini-5h":{"remaining_fraction":0.85},"gemini-weekly":{"remaining_fraction":0.93}},"cycle_mode":"auto","task_count":1,"terminal_width":120}' \
   | "$HOME/.gemini/antigravity-cli/bin/agy-statusline" && echo ""
 ```
 
 **기대 출력:**
 ```text
-? for shortcuts                     auto · Gemini 4 Argon · Medium · 1 task(s) · /tasks · Ctx 14% · Plan 25%
+? for shortcuts                       auto · Gemini 4 Neon · Medium · 1 task(s) · /tasks · Ctx 14% · Plan 5h 15% Wk 7%
 ```
 
 실제 `agy` 세션에서는 `/statusline on`을 입력하거나 `agy`를 재시작하면 즉시 반영됩니다.

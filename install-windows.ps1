@@ -12,24 +12,28 @@ New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
 $SrcGo = Join-Path $ScriptDir "agy-statusline.go"
 $SrcBin = Join-Path $ScriptDir "agy-statusline.exe"
 
-Copy-Item -Force -Path $SrcGo -Destination $TargetGo
+if ([System.IO.Path]::GetFullPath($SrcGo) -ine [System.IO.Path]::GetFullPath($TargetGo)) {
+    Copy-Item -Force -Path $SrcGo -Destination $TargetGo
+}
 
 if (Test-Path $SrcBin) {
-    Copy-Item -Force -Path $SrcBin -Destination $TargetBin
+    if ([System.IO.Path]::GetFullPath($SrcBin) -ine [System.IO.Path]::GetFullPath($TargetBin)) {
+        Copy-Item -Force -Path $SrcBin -Destination $TargetBin
+    }
 } else {
     Push-Location $BinDir
     try {
         if (-not (Test-Path "go.mod")) {
             go mod init agy-statusline | Out-Null
         }
-        go build -ldflags="-s -w" -o $TargetBin $TargetGo
+        go build -trimpath -ldflags="-s -w" -o $TargetBin $TargetGo
     } finally {
         Pop-Location
     }
 }
 
 $pyCmd = Get-Command python -ErrorAction SilentlyContinue
-if ($null -ne $pyCmd) {
+if ($null -ne $pyCmd -and $pyCmd.Source -notlike "*\WindowsApps\*") {
     $pyScript = @'
 import json
 import os
